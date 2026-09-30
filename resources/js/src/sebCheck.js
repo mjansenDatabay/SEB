@@ -20,19 +20,24 @@
  * <https://github.com/hrz-unimr/Ilias.SEBPlugin>
  */
 
+const COOKIE_ATTRIBUTES = ';path=/;SameSite=Lax';
+
 /**
  * @param {DOMDocument} documentParam
  * @returns {void}
  */
-function tearDownSEBKey(documentParam) {
+function writeSebCookies(documentParam) {
   const document = documentParam;
-  if (typeof SafeExamBrowser !== 'undefined'
-    && typeof SafeExamBrowser.security !== 'undefined'
-    && SafeExamBrowser.security.browserExamKey !== '') {
-    document.cookie = 'examKey=;expires=-1';
-    document.cookie = 'configKey=;expires=-1';
-    document.cookie = 'sebClientVersion=;expires=-1';
+  if (typeof SafeExamBrowser === 'undefined'
+    || typeof SafeExamBrowser.security === 'undefined'
+    || SafeExamBrowser.security.browserExamKey === '') {
+    return;
   }
+  const pageUrl = document.defaultView.location.href.split('#')[0];
+  document.cookie = `examKey=${SafeExamBrowser.security.browserExamKey}${COOKIE_ATTRIBUTES}`;
+  document.cookie = `configKey=${SafeExamBrowser.security.configKey}${COOKIE_ATTRIBUTES}`;
+  document.cookie = `sebClientVersion=${SafeExamBrowser.version}${COOKIE_ATTRIBUTES}`;
+  document.cookie = `sebUri=${encodeURIComponent(pageUrl)}${COOKIE_ATTRIBUTES}`;
 }
 
 /**
@@ -49,10 +54,7 @@ function sendRequest(url, document) {
           document.write(data);
           document.close();
         });
-        return;
       }
-
-      return;
     });
 }
 
@@ -61,7 +63,22 @@ function sendRequest(url, document) {
  * @param {DOMDocument} document
  * @returns {void}
  */
-export default function setupCheckSEBKey(url, document) {
-  document.defaultView.addEventListener('beforeunload', () => tearDownSEBKey(document));
+function afterKeysReady(url, document) {
+  writeSebCookies(document);
   sendRequest(url, document);
+}
+
+/**
+ * @param {String} url
+ * @param {DOMDocument} document
+ * @returns {void}
+ */
+export default function setupCheckSEBKey(url, document) {
+  if (typeof SafeExamBrowser !== 'undefined'
+    && typeof SafeExamBrowser.security !== 'undefined'
+    && typeof SafeExamBrowser.security.updateKeys === 'function') {
+    SafeExamBrowser.security.updateKeys(() => afterKeysReady(url, document));
+  } else {
+    afterKeysReady(url, document);
+  }
 }

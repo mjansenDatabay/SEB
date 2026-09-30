@@ -57,13 +57,28 @@ class SEBModificationProvider extends AbstractModificationPluginProvider
     protected PluginIdentificationProvider $if;
     private const SCRIPT = <<<SCRIPT
 <script>
+(function () {
+    var attrs = ';path=/;SameSite=Lax';
+    function setSebCookies() {
+        if (typeof SafeExamBrowser === 'undefined'
+            || typeof SafeExamBrowser.security === 'undefined'
+            || SafeExamBrowser.security.browserExamKey === '') {
+            return;
+        }
+        var pageUrl = location.href.split('#')[0];
+        document.cookie = 'examKey=' + SafeExamBrowser.security.browserExamKey + attrs;
+        document.cookie = 'configKey=' + SafeExamBrowser.security.configKey + attrs;
+        document.cookie = 'sebClientVersion=' + SafeExamBrowser.version + attrs;
+        document.cookie = 'sebUri=' + encodeURIComponent(pageUrl) + attrs;
+    }
     if (typeof SafeExamBrowser !== 'undefined'
         && typeof SafeExamBrowser.security !== 'undefined'
-        && SafeExamBrowser.security.browserExamKey !== '') {
-        document.cookie = "examKey=" + SafeExamBrowser.security.browserExamKey;
-        document.cookie = "configKey=" + SafeExamBrowser.security.configKey;
-        document.cookie = "sebClientVersion=" + SafeExamBrowser.version;
+        && typeof SafeExamBrowser.security.updateKeys === 'function') {
+        SafeExamBrowser.security.updateKeys(setSebCookies);
+    } else {
+        setSebCookies();
     }
+})();
 </script>
 SCRIPT;
 

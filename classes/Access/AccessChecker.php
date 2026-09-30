@@ -231,7 +231,23 @@ class AccessChecker
     private function detectKeyCheckPossibleOrForced(): bool
     {
         $check_forced = \ilSession::get('check_forced') ?? 0;
-        if ($this->data->getMode() === DataModes::COOKIE
+        $mode = $this->data->getMode();
+
+        /*
+         * macOS/WKWebView has no BEK header. The JS path can only set the cookie after
+         * a real page has been delivered. goto.php only redirects and must not consume
+         * that single pass. Subsequent NONE requests are denied.
+         */
+        if ($mode === DataModes::NONE && $this->isRedirectHopWithoutPage()) {
+            return false;
+        }
+
+        if ($mode === DataModes::NONE && $check_forced === 0) {
+            \ilSession::set('check_forced', 1);
+            return false;
+        }
+
+        if ($mode === DataModes::COOKIE
             && ($this->data->getExamKey() === '' || $check_forced === 0)) {
             \ilSession::set('check_forced', ++$check_forced);
             return false;
@@ -245,12 +261,12 @@ class AccessChecker
         \ilSession::clear('url_to_check');
         $exam_key = $this->data->getExamKey();
         if ($exam_key === '') {
-            \ilSession::set('cookie_ui', $this->retrieveFullUri());
+            \ilSession::set('cookie_uri', $this->retrieveFullUri());
             return SEBRequestTypes::NOT_A_SEB_REQUEST;
         }
 
         $uri = $this->data->getMode() === DataModes::COOKIE
-                ? $this->data->getCookieUri()
+                ? ($this->data->getCookieUri() ?? '')
                 : $this->data->getRequestUri();
 
         if ($this->keys_checker->checkObjectKey(
@@ -283,7 +299,7 @@ class AccessChecker
         $data = new Data(
             $mode,
             $this->retrieveFullUri(),
-            \ilSession::get('cookie_uri')
+            $this->retrieveHashedPageUri() ?? \ilSession::get('cookie_uri')
         );
 
         switch ($mode) {
@@ -303,6 +319,26 @@ class AccessChecker
             default:
                 return $data;
         }
+    }
+
+    private function retrieveHashedPageUri(): ?string
+    {
+        if (!$this->http->wrapper()->cookie()->has('sebUri')) {
+            return null;
+        }
+
+        $seb_uri = $this->http->wrapper()->cookie()->retrieve(
+            'sebUri',
+            $this->refinery->kindlyTo()->string()
+        );
+        if ($seb_uri === '') {
+            return null;
+        }
+        if (!str_starts_with($seb_uri, 'http')) {
+            $seb_uri = rawurldecode($seb_uri);
+        }
+
+        return $seb_uri !== '' ? $seb_uri : null;
     }
 
     private function retrieveFullUri(): string
@@ -325,7 +361,17 @@ class AccessChecker
             $host = $root_uri->getHost();
         }
 
-        return $protocol . "://" . $host . $port . $path . $query;
+        $port_string = $port !== null ? ':' . $port : '';
+
+        return $protocol . '://' . $host . $port_string . $path . $query;
+    }
+
+    private function isRedirectHopWithoutPage(): bool
+    {
+        $path = $this->http->request()->getUri()->getPath();
+
+        return stristr($path, 'goto.php') !== false
+            || stristr($path, '/go/') !== false;
     }
 
     private function updateControlURIInSession(): void

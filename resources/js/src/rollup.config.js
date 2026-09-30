@@ -1,6 +1,4 @@
-import terser from '@rollup/plugin-terser';
 import copyright from './copyright.js';
-import preserveCopyright from '../../../../../../../../../../CI/Copyright-Checker/preserveCopyright.js';
 
 export default {
   external: [
@@ -18,12 +16,5 @@ export default {
       SafeExamBrowser: 'SafeExamBrowser',
       ilias: 'il',
     },
-    plugins: [
-      terser({
-        format: {
-          comments: preserveCopyright,
-        },
-      }),
-    ],
   },
 };
