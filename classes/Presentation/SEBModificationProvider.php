@@ -59,6 +59,12 @@ class SEBModificationProvider extends AbstractModificationPluginProvider
 <script>
 (function () {
     var attrs = ';path=/;SameSite=Lax';
+    function hasExamKeyCookie() {
+        return document.cookie.split(';').some(function (part) {
+            var cookie = part.trim();
+            return cookie.indexOf('examKey=') === 0 && cookie.length > 8;
+        });
+    }
     function setSebCookies() {
         if (typeof SafeExamBrowser === 'undefined'
             || typeof SafeExamBrowser.security === 'undefined'
@@ -73,9 +79,15 @@ class SEBModificationProvider extends AbstractModificationPluginProvider
     }
     if (typeof SafeExamBrowser !== 'undefined'
         && typeof SafeExamBrowser.security !== 'undefined'
+        && SafeExamBrowser.security.browserExamKey
+        && !hasExamKeyCookie()) {
+        setSebCookies();
+    }
+    if (typeof SafeExamBrowser !== 'undefined'
+        && typeof SafeExamBrowser.security !== 'undefined'
         && typeof SafeExamBrowser.security.updateKeys === 'function') {
         SafeExamBrowser.security.updateKeys(setSebCookies);
-    } else {
+    } else if (!hasExamKeyCookie()) {
         setSebCookies();
     }
 })();

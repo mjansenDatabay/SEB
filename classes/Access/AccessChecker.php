@@ -72,6 +72,11 @@ class AccessChecker
         private readonly HTTPServices $http,
         private readonly Configuration $config
     ) {
+        // The OpenID Connect callback is still anonymous when this runs, and it
+        // redirects before JavaScript can store its address. macOS hashes that
+        // address, so it has to be remembered here.
+        $this->rememberSeenRequestUri();
+
         if (!$this->user->getId()
             || $this->user->getId() === ANONYMOUS_USER_ID
             || $this->rbacreview->isAssigned($this->user->getId(), SYSTEM_ROLE_ID)) {
@@ -261,37 +266,153 @@ class AccessChecker
         \ilSession::clear('url_to_check');
         $exam_key = $this->data->getExamKey();
         if ($exam_key === '') {
-            \ilSession::set('cookie_uri', $this->retrieveFullUri());
+            $this->rememberCookieUri($this->retrieveFullUri());
             return SEBRequestTypes::NOT_A_SEB_REQUEST;
         }
 
-        $uri = $this->data->getMode() === DataModes::COOKIE
-                ? ($this->data->getCookieUri() ?? '')
-                : $this->data->getRequestUri();
-
-        if ($this->keys_checker->checkObjectKey(
+        foreach ($this->urisForKeyCheck() as $uri) {
+            if ($this->keys_checker->checkObjectKey(
                 $exam_key,
                 $uri,
                 $ref_id,
                 $this->isInsecureUnhashedMode()
             )) {
-            return SEBRequestTypes::OBJECT_KEY;
-        }
-        if ($this->keys_checker->checkGlobalKey(
+                $this->rememberMatchedCookieUri($uri);
+                return SEBRequestTypes::OBJECT_KEY;
+            }
+            if ($this->keys_checker->checkGlobalKey(
                 $exam_key,
                 $uri,
                 $this->isInsecureUnhashedMode()
             )) {
-            return SEBRequestTypes::GLOBAL_KEY;
-        }
-        if (!$ref_id && $this->keys_checker->checkKeyAgainstAllObjectKeys(
+                $this->rememberMatchedCookieUri($uri);
+                return SEBRequestTypes::GLOBAL_KEY;
+            }
+            if (!$ref_id && $this->keys_checker->checkKeyAgainstAllObjectKeys(
                 $exam_key,
                 $uri,
                 $this->isInsecureUnhashedMode()
             )) {
-            return SEBRequestTypes::OBJECT_KEY_UNSPECIFIC;
+                $this->rememberMatchedCookieUri($uri);
+                return SEBRequestTypes::OBJECT_KEY_UNSPECIFIC;
+            }
         }
         return SEBRequestTypes::INVALID;
+    }
+
+    /**
+     * macOS keeps one Browser Exam Key for the URL that was actually opened.
+     * A redirect such as goto.php/root/1 changes the address before JavaScript
+     * runs, and updateKeys() does not refresh the key. The hash then belongs
+     * to the redirect URL, not to the page that is finally shown.
+     *
+     * @return list<string>
+     */
+    private function urisForKeyCheck(): array
+    {
+        if ($this->data->getMode() !== DataModes::COOKIE) {
+            $request_uri = $this->data->getRequestUri();
+            return $request_uri !== '' ? [$request_uri] : [];
+        }
+
+        $seen = \ilSession::get('seb_seen_uris');
+        $candidates = [
+            \ilSession::get('cookie_uri_matched'),
+            $this->data->getRequestUri(),
+            $this->data->getCookieUri(),
+            \ilSession::get('cookie_uri_previous'),
+            \ilSession::get('cookie_uri'),
+        ];
+        if (\is_array($seen)) {
+            $candidates = array_merge($candidates, $seen);
+        }
+        $uris = [];
+        foreach ($candidates as $uri) {
+            foreach ($this->urlVariants($uri) as $variant) {
+                if (!\in_array($variant, $uris, true)) {
+                    $uris[] = $variant;
+                }
+            }
+        }
+
+        return $uris;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function urlVariants(mixed $uri): array
+    {
+        if (!is_string($uri) || $uri === '') {
+            return [];
+        }
+
+        $variants = [$uri];
+        $parts = parse_url($uri);
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return $variants;
+        }
+
+        $query = [];
+        if (isset($parts['query']) && $parts['query'] !== '') {
+            parse_str($parts['query'], $query);
+            $variants[] = $parts['scheme'] . '://' . $parts['host']
+                . (isset($parts['port']) ? ':' . $parts['port'] : '')
+                . ($parts['path'] ?? '');
+        }
+        $without_empty = array_filter(
+            $query,
+            static fn (mixed $value): bool => $value !== '' && $value !== null
+        );
+        if ($without_empty === $query) {
+            return $variants;
+        }
+
+        $rebuilt = $parts['scheme'] . '://' . $parts['host']
+            . (isset($parts['port']) ? ':' . $parts['port'] : '')
+            . ($parts['path'] ?? '');
+        if ($without_empty !== []) {
+            $rebuilt .= '?' . http_build_query($without_empty);
+        }
+        $variants[] = $rebuilt;
+
+        return $variants;
+    }
+
+    private function rememberSeenRequestUri(): void
+    {
+        $uri = $this->retrieveFullUri();
+        if ($uri === '') {
+            return;
+        }
+
+        $seen = \ilSession::get('seb_seen_uris');
+        if (!is_array($seen)) {
+            $seen = [];
+        }
+        if (in_array($uri, $seen, true)) {
+            return;
+        }
+
+        $seen[] = $uri;
+        if (count($seen) > 8) {
+            $seen = array_slice($seen, -8);
+        }
+        \ilSession::set('seb_seen_uris', $seen);
+    }
+
+    private function rememberCookieUri(string $uri): void
+    {
+        $current = \ilSession::get('cookie_uri');
+        if (is_string($current) && $current !== '' && $current !== $uri) {
+            \ilSession::set('cookie_uri_previous', $current);
+        }
+        \ilSession::set('cookie_uri', $uri);
+    }
+
+    private function rememberMatchedCookieUri(string $uri): void
+    {
+        \ilSession::set('cookie_uri_matched', $uri);
     }
 
     private function retrieveSEBData(DataModes $mode, string $cookie_key): Data
@@ -379,7 +500,7 @@ class AccessChecker
         if (!in_array($this->ctrl->getCmd(''), self::CMDS_WITHOUT_URI_UPDATE)
             && stristr($this->http->request()->getUri()->getPath(), 'goto.php') === false
             && stristr($this->http->request()->getUri()->getPath(), '/go/') === false) {
-            \ilSession::set('cookie_uri', $this->retrieveFullUri());
+            $this->rememberCookieUri($this->retrieveFullUri());
         }
     }
 }

@@ -48,13 +48,28 @@ https://github.com/hrz-unimr/Ilias.SEBPlugin
 
   /**
    * @param {DOMDocument} documentParam
+   * @returns {boolean}
+   */
+  function hasExamKeyCookie(documentParam) {
+    return documentParam.cookie.split(';').some((part) => {
+      const cookie = part.trim();
+      return cookie.startsWith('examKey=') && cookie.length > 'examKey='.length;
+    });
+  }
+
+  /**
+   * @param {DOMDocument} documentParam
+   * @param {boolean} replaceExisting
    * @returns {void}
    */
-  function writeSebCookies(documentParam) {
+  function writeSebCookies(documentParam, replaceExisting) {
     const document = documentParam;
     if (typeof SafeExamBrowser === 'undefined'
       || typeof SafeExamBrowser.security === 'undefined'
       || SafeExamBrowser.security.browserExamKey === '') {
+      return;
+    }
+    if (!replaceExisting && hasExamKeyCookie(document)) {
       return;
     }
     const pageUrl = document.defaultView.location.href.split('#')[0];
@@ -87,8 +102,8 @@ https://github.com/hrz-unimr/Ilias.SEBPlugin
    * @param {DOMDocument} document
    * @returns {void}
    */
-  function afterKeysReady(url, document) {
-    writeSebCookies(document);
+  function afterKeysReady(url, document, replaceExisting) {
+    writeSebCookies(document, replaceExisting);
     sendRequest(url, document);
   }
 
@@ -98,13 +113,23 @@ https://github.com/hrz-unimr/Ilias.SEBPlugin
    * @returns {void}
    */
   function setupCheckSEBKey(url, document) {
-    if (typeof SafeExamBrowser !== 'undefined'
-      && typeof SafeExamBrowser.security !== 'undefined'
-      && typeof SafeExamBrowser.security.updateKeys === 'function') {
-      SafeExamBrowser.security.updateKeys(() => afterKeysReady(url, document));
-    } else {
-      afterKeysReady(url, document);
+    const security = typeof SafeExamBrowser !== 'undefined' ? SafeExamBrowser.security : undefined;
+    const writePresentKey = () => {
+      if (!hasExamKeyCookie(document)) {
+        afterKeysReady(url, document, false);
+      }
+    };
+
+    if (security && security.browserExamKey) {
+      writePresentKey();
     }
+    if (security && typeof security.updateKeys === 'function') {
+      security.updateKeys(() => {
+        afterKeysReady(url, document, true);
+      });
+      return;
+    }
+    writePresentKey();
   }
 
   /**
