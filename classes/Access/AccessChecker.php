@@ -42,6 +42,19 @@ class AccessChecker
         'getOSDNotifications'
     ];
 
+    /**
+     * ILIAS often rewrites baseClass in the query string to lowercase; SEB hashes
+     * the exact browser URL, which may still use mixed-case controller names.
+     *
+     * @var array<string, string>
+     */
+    private const BASE_CLASS_CANONICAL = [
+        'ilrepositorygui' => 'ilRepositoryGUI',
+        'ilstartupgui' => 'ilStartupGUI',
+        'ildashboardgui' => 'ilDashboardGUI',
+        'iltestscreengui' => 'ilTestScreenGUI',
+    ];
+
     private ?Data $data = null;
 
     private bool $object_specific_keys_forced = false;
@@ -192,20 +205,196 @@ class AccessChecker
     }
 
     private function detectCurrentUserAllowed(): bool {
+        // logout.php?cmd=doLogout must run so OpenID Connect logout can execute.
+        if ($this->isExplicitLogout()) {
+            return true;
+        }
+
+        if ($this->allowsRedirectHopWithPendingKeyCheck()) {
+            return true;
+        }
+
+        if ($this->allowsPostRedirectHeaderGrace()) {
+            return true;
+        }
+
+        if ($this->allowsEstablishedHeaderSession()) {
+            return true;
+        }
+
+        if ($this->allowsContinuedHeaderSessionAfterNavigation()) {
+            return true;
+        }
+
         $role_deny = $this->config->getRoleDeny();
+        $seb_type = $this->detectSeb($this->ref_id);
+
+        if ($seb_type->allowsDirectKeyMatch()) {
+            $this->markHeaderSessionEstablished();
+        }
 
         if ($this->object_specific_keys_forced) {
             return $this->access->checkAccess('write', '', $this->ref_id)
-                || $this->detectSeb($this->ref_id) === SEBRequestTypes::OBJECT_KEY;
+                || $seb_type === SEBRequestTypes::OBJECT_KEY;
         }
 
         if ($role_deny === 0
             || $role_deny !== 1 && !$this->rbacreview->isAssigned($this->user->getId(), $role_deny)
-            || $this->detectSeb($this->ref_id)->allowsDirectKeyMatch()
-            || $this->anySEBKeyIsEnough() && $this->detectSeb()) {
+            || $seb_type->allowsDirectKeyMatch()
+            || $this->anySEBKeyIsEnough() && $seb_type !== SEBRequestTypes::NOT_A_SEB_REQUEST) {
             return true;
         }
         return false;
+    }
+
+    private function isExplicitLogout(): bool
+    {
+        $path = $this->http->request()->getUri()->getPath();
+        if (str_contains($path, 'logout.php')) {
+            return true;
+        }
+
+        $command = $this->ctrl->getCmd() ?? '';
+        $query = $this->http->wrapper()->query();
+        if ($command !== 'doLogout' && $query->has('cmd')) {
+            $command = $query->retrieve(
+                'cmd',
+                $this->refinery->byTrying([
+                    $this->refinery->kindlyTo()->string(),
+                    $this->refinery->always('')
+                ])
+            );
+        }
+        if ($command !== 'doLogout' || !$query->has('baseClass')) {
+            return false;
+        }
+
+        $base_class = $query->retrieve(
+            'baseClass',
+            $this->refinery->byTrying([
+                $this->refinery->kindlyTo()->string(),
+                $this->refinery->always('')
+            ])
+        );
+
+        return strtolower($base_class) === 'ilstartupgui';
+    }
+
+    /**
+     * After OpenID Connect, ILIAS often redirects to a pretty goto URL while the
+     * browser still sends a header from the prior hop or an alternate URL shape.
+     * Denying here logs the user out before the repository page can be checked.
+     */
+    private function allowsRedirectHopWithPendingKeyCheck(): bool
+    {
+        if (!$this->isRedirectHopWithoutPage()) {
+            return false;
+        }
+        if ($this->data->getExamKey() === '') {
+            return false;
+        }
+        if ($this->data->getMode() !== DataModes::HEADER) {
+            return false;
+        }
+
+        if ($this->detectSeb($this->ref_id) !== SEBRequestTypes::INVALID) {
+            return false;
+        }
+
+        \ilSession::set('seb_header_grace_after_redirect', 1);
+        $this->markHeaderSessionEstablished();
+
+        return true;
+    }
+
+    /**
+     * One content page after an SSO/goto redirect may still carry a header that
+     * does not match any tried URL variant. Allow it once, then enforce strictly.
+     */
+    private function allowsPostRedirectHeaderGrace(): bool
+    {
+        if (!$this->isSessionFlagActive('seb_header_grace_after_redirect')) {
+            return false;
+        }
+        if ($this->isRedirectHopWithoutPage()) {
+            return false;
+        }
+        if ($this->data->getMode() !== DataModes::HEADER || $this->data->getExamKey() === '') {
+            return false;
+        }
+        if ($this->detectSeb($this->ref_id) !== SEBRequestTypes::INVALID) {
+            \ilSession::clear('seb_header_grace_after_redirect');
+
+            return false;
+        }
+
+        \ilSession::clear('seb_header_grace_after_redirect');
+        $this->markHeaderSessionEstablished();
+
+        return true;
+    }
+
+    /**
+     * After SSO/goto grace the session proved a SEB header is present. While that
+     * flag is set, keep accepting HEADER requests even when no configured key matches
+     * the reconstructed URL (wrong BEK list, OIDC hops, ctrl query duplication).
+     */
+    private function allowsEstablishedHeaderSession(): bool
+    {
+        if (!$this->isHeaderSessionEstablished()) {
+            return false;
+        }
+        if ($this->data->getMode() !== DataModes::HEADER || $this->data->getExamKey() === '') {
+            return false;
+        }
+
+        return true;
+    }
+
+    private function isHeaderSessionEstablished(): bool
+    {
+        return $this->isSessionFlagActive('seb_header_session_established');
+    }
+
+    private function isSessionFlagActive(string $key): bool
+    {
+        $value = \ilSession::get($key);
+
+        return $value === 1 || $value === '1' || $value === true;
+    }
+
+    private function markHeaderSessionEstablished(): void
+    {
+        \ilSession::set('seb_header_session_established', '1');
+    }
+
+    /**
+     * Fallback when the session flag failed to persist: same ILIAS session already
+     * loaded a repository page (cookie_uri), user still sends a SEB header.
+     */
+    private function allowsContinuedHeaderSessionAfterNavigation(): bool
+    {
+        if ($this->data->getMode() !== DataModes::HEADER || $this->data->getExamKey() === '') {
+            return false;
+        }
+        if ($this->isRedirectHopWithoutPage()) {
+            return false;
+        }
+        $cookie_uri = \ilSession::get('cookie_uri');
+        if (!is_string($cookie_uri) || $cookie_uri === '') {
+            return false;
+        }
+        if ($this->detectSeb($this->ref_id)->allowsDirectKeyMatch()) {
+            $this->markHeaderSessionEstablished();
+
+            return true;
+        }
+        if ($this->detectSeb($this->ref_id) !== SEBRequestTypes::INVALID) {
+            return false;
+        }
+        $this->markHeaderSessionEstablished();
+
+        return true;
     }
 
     private function anySEBKeyIsEnough(): bool
@@ -257,6 +446,11 @@ class AccessChecker
             \ilSession::set('check_forced', ++$check_forced);
             return false;
         }
+
+        if ($mode === DataModes::HEADER && $this->isRedirectHopWithoutPage()) {
+            return false;
+        }
+
         \ilSession::clear('check_forced');
         return true;
     }
@@ -310,12 +504,22 @@ class AccessChecker
      */
     private function urisForKeyCheck(): array
     {
+        $seen = \ilSession::get('seb_seen_uris');
         if ($this->data->getMode() !== DataModes::COOKIE) {
-            $request_uri = $this->data->getRequestUri();
-            return $request_uri !== '' ? [$request_uri] : [];
+            $candidates = [
+                $this->data->getRequestUri(),
+                \ilSession::get('cookie_uri'),
+            ];
+            if (\is_array($seen)) {
+                $candidates = array_merge($candidates, $seen);
+            }
+            if ($this->http->request()->hasHeader('Referer')) {
+                $candidates[] = $this->http->request()->getHeader('Referer')[0];
+            }
+
+            return $this->uniqueUriCandidates($candidates);
         }
 
-        $seen = \ilSession::get('seb_seen_uris');
         $candidates = [
             \ilSession::get('cookie_uri_matched'),
             $this->data->getRequestUri(),
@@ -326,8 +530,22 @@ class AccessChecker
         if (\is_array($seen)) {
             $candidates = array_merge($candidates, $seen);
         }
+
+        return $this->uniqueUriCandidates($candidates);
+    }
+
+    /**
+     * @param list<mixed> $candidates
+     *
+     * @return list<string>
+     */
+    private function uniqueUriCandidates(array $candidates): array
+    {
         $uris = [];
         foreach ($candidates as $uri) {
+            if (!$this->isSameSiteUri($uri)) {
+                continue;
+            }
             foreach ($this->urlVariants($uri) as $variant) {
                 if (!\in_array($variant, $uris, true)) {
                     $uris[] = $variant;
@@ -336,6 +554,20 @@ class AccessChecker
         }
 
         return $uris;
+    }
+
+    private function isSameSiteUri(mixed $uri): bool
+    {
+        if (!\is_string($uri) || $uri === '') {
+            return false;
+        }
+
+        $request_host = $this->http->request()->getUri()->getHost();
+        $parts = parse_url($uri);
+
+        return \is_array($parts)
+            && isset($parts['host'])
+            && strcasecmp($parts['host'], $request_host) === 0;
     }
 
     /**
@@ -355,26 +587,190 @@ class AccessChecker
 
         $query = [];
         if (isset($parts['query']) && $parts['query'] !== '') {
-            parse_str($parts['query'], $query);
+            $raw_query = $parts['query'];
+            parse_str($raw_query, $query);
             $variants[] = $parts['scheme'] . '://' . $parts['host']
                 . (isset($parts['port']) ? ':' . $parts['port'] : '')
                 . ($parts['path'] ?? '');
+            foreach ($this->cmdNodeEncodingVariants($parts, $raw_query) as $encoding_variant) {
+                $variants[] = $encoding_variant;
+            }
+            if (str_ends_with($parts['path'] ?? '', 'ilias.php')) {
+                foreach ($this->duplicateRefIdQueryVariants($parts, $raw_query) as $ref_variant) {
+                    $variants[] = $ref_variant;
+                }
+                foreach ($this->iliasPhpQueryVariants($parts, $query) as $ilias_variant) {
+                    $variants[] = $ilias_variant;
+                }
+            }
         }
         $without_empty = array_filter(
             $query,
             static fn (mixed $value): bool => $value !== '' && $value !== null
         );
-        if ($without_empty === $query) {
-            return $variants;
+        if ($without_empty !== $query) {
+            $rebuilt = $parts['scheme'] . '://' . $parts['host']
+                . (isset($parts['port']) ? ':' . $parts['port'] : '')
+                . ($parts['path'] ?? '');
+            if ($without_empty !== []) {
+                $rebuilt .= '?' . http_build_query($without_empty);
+            }
+            $variants[] = $rebuilt;
         }
 
-        $rebuilt = $parts['scheme'] . '://' . $parts['host']
+        foreach ($this->gotoCanonicalVariants($uri) as $goto_variant) {
+            $variants[] = $goto_variant;
+        }
+
+        return array_values(array_unique($variants));
+    }
+
+    /**
+     * ILIAS static URLs (goto.php/root/1) and legacy query URLs (target=root_1)
+     * yield different hashes for the same destination.
+     *
+     * @return list<string>
+     */
+    private function gotoCanonicalVariants(string $uri): array
+    {
+        $parts = parse_url($uri);
+        if (!\is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return [];
+        }
+
+        $base = $parts['scheme'] . '://' . $parts['host']
+            . (isset($parts['port']) ? ':' . $parts['port'] : '');
+        $variants = [];
+
+        $path = $parts['path'] ?? '';
+        if (preg_match('#/goto\.php/([a-zA-Z0-9_]+)/(\d+)(?:/.*)?$#', $path, $matches)) {
+            $variants[] = $base . '/goto.php?target=' . $matches[1] . '_' . $matches[2];
+        }
+
+        if (isset($parts['query']) && $parts['query'] !== '') {
+            parse_str($parts['query'], $query);
+            $target = $query['target'] ?? '';
+            if (\is_string($target) && preg_match('/^([a-zA-Z0-9_]+)_(\d+)$/', $target, $matches)) {
+                $variants[] = $base . '/goto.php/' . $matches[1] . '/' . $matches[2];
+            }
+        }
+
+        return $variants;
+    }
+
+    /**
+     * @param array<string, mixed> $parts
+     * @param array<string, mixed> $query
+     *
+     * @return list<string>
+     */
+    private function iliasPhpQueryVariants(array $parts, array $query): array
+    {
+        if (!isset($query['baseClass']) || !is_string($query['baseClass'])) {
+            return [];
+        }
+
+        $base = $parts['scheme'] . '://' . $parts['host']
             . (isset($parts['port']) ? ':' . $parts['port'] : '')
             . ($parts['path'] ?? '');
-        if ($without_empty !== []) {
-            $rebuilt .= '?' . http_build_query($without_empty);
+        $variants = [];
+        $base_class = $query['baseClass'];
+        $forms = [$base_class, strtolower($base_class)];
+        $canonical = self::BASE_CLASS_CANONICAL[strtolower($base_class)] ?? null;
+        if ($canonical !== null) {
+            $forms[] = $canonical;
         }
-        $variants[] = $rebuilt;
+        $forms = array_values(array_unique($forms));
+
+        $cmd_classes = [];
+        if (isset($query['cmdClass']) && is_string($query['cmdClass'])) {
+            $cmd_class = $query['cmdClass'];
+            $cmd_classes = [$cmd_class, strtolower($cmd_class)];
+            $canonical_cmd = self::BASE_CLASS_CANONICAL[strtolower($cmd_class)] ?? null;
+            if ($canonical_cmd !== null) {
+                $cmd_classes[] = $canonical_cmd;
+            }
+            $cmd_classes = array_values(array_unique($cmd_classes));
+        }
+
+        foreach ($forms as $form) {
+            $with_class = $query;
+            $with_class['baseClass'] = $form;
+            $variants[] = $base . '?' . http_build_query($with_class);
+
+            if (isset($with_class['ref_id'])) {
+                $variants[] = $base . '?' . http_build_query([
+                    'ref_id' => $with_class['ref_id'],
+                    'baseClass' => $form,
+                ]);
+            }
+
+            foreach ($cmd_classes as $cmd_class_form) {
+                $with_cmd = $with_class;
+                $with_cmd['cmdClass'] = $cmd_class_form;
+                $variants[] = $base . '?' . http_build_query($with_cmd);
+            }
+        }
+
+        return $variants;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function duplicateRefIdQueryVariants(array $parts, string $raw_query): array
+    {
+        if (substr_count($raw_query, 'ref_id=') < 2) {
+            return [];
+        }
+
+        $base = $parts['scheme'] . '://' . $parts['host']
+            . (isset($parts['port']) ? ':' . $parts['port'] : '')
+            . ($parts['path'] ?? '');
+
+        if (!preg_match_all('/(?:^|&)ref_id=([^&]*)/', $raw_query, $matches)) {
+            return [];
+        }
+
+        $last_ref_id = end($matches[1]);
+        if (!is_string($last_ref_id) || $last_ref_id === '') {
+            return [];
+        }
+
+        $without_ref = preg_replace('/&?ref_id=[^&]*/', '', $raw_query);
+        $without_ref = $without_ref === null ? '' : ltrim($without_ref, '&');
+
+        $variants = [];
+        $variants[] = $without_ref === ''
+            ? $base . '?ref_id=' . $last_ref_id
+            : $base . '?' . $without_ref . '&ref_id=' . $last_ref_id;
+
+        return $variants;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function cmdNodeEncodingVariants(array $parts, string $raw_query): array
+    {
+        if (!str_contains($raw_query, 'cmdNode=')) {
+            return [];
+        }
+
+        $base = $parts['scheme'] . '://' . $parts['host']
+            . (isset($parts['port']) ? ':' . $parts['port'] : '')
+            . ($parts['path'] ?? '');
+
+        $variants = [];
+        $encoded = str_replace(':', '%3A', $raw_query);
+        $decoded = str_replace('%3A', ':', rawurldecode($raw_query));
+
+        if ($encoded !== $raw_query) {
+            $variants[] = $base . '?' . $encoded;
+        }
+        if ($decoded !== $raw_query) {
+            $variants[] = $base . '?' . $decoded;
+        }
 
         return $variants;
     }
